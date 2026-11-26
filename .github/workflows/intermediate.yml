@@ -1,0 +1,220 @@
+name: LR9 - Intermediate Artifact Management
+
+on:
+  push:
+    tags:
+      - "v*"
+
+concurrency:
+  group: lab9-release-publish
+  cancel-in-progress: false
+
+jobs:
+  build-publish:
+    name: Build and publish release wheel
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      packages: write
+
+    outputs:
+      registry: ${{ steps.metadata.outputs.registry }}
+      tag: ${{ steps.metadata.outputs.tag }}
+      version: ${{ steps.metadata.outputs.version }}
+      package_name: ${{ steps.metadata.outputs.package_name }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install build setuptools wheel
+
+      - name: Extract SemVer version
+        id: metadata
+        run: |
+          TAG="$GITHUB_REF_NAME"
+
+          if ! [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Invalid SemVer tag: $TAG"
+            exit 1
+          fi
+
+          VERSION="${TAG#v}"
+          REPOSITORY="${GITHUB_REPOSITORY,,}"
+          PACKAGE_NAME="${REPOSITORY#*/}-release-wheel"
+          REGISTRY="ghcr.io/$REPOSITORY-release-wheel"
+
+          echo "registry=$REGISTRY" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "package_name=$PACKAGE_NAME" >> "$GITHUB_OUTPUT"
+
+          echo "Git tag: $TAG"
+          echo "Package version: $VERSION"
+          echo "Registry: $REGISTRY"
+
+      - name: Build release wheel
+        run: |
+          python -m build --wheel --no-isolation
+          ls -lh dist/
+
+      - name: Save wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ steps.metadata.outputs.version }}
+          path: dist/*.whl
+          retention-days: 14
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Set up ORAS
+        uses: oras-project/setup-oras@v2
+        with:
+          version: "1.3.0"
+
+      - name: Login to GitHub Packages
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | oras login ghcr.io \
+            --username "$GITHUB_ACTOR" \
+            --password-stdin
+
+      - name: Publish release wheel
+        env:
+          REGISTRY: ${{ steps.metadata.outputs.registry }}
+          TAG: ${{ steps.metadata.outputs.tag }}
+        run: |
+          cd dist
+          WHEEL=$(basename "$(ls *.whl)")
+
+          oras push \
+            --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            "$REGISTRY:$TAG" \
+            "$WHEEL:application/octet-stream"
+
+          echo "Published release: $REGISTRY:$TAG"
+
+      - name: List published versions
+        env:
+          REGISTRY: ${{ steps.metadata.outputs.registry }}
+        run: oras repo tags "$REGISTRY"
+
+  download-test:
+    name: Download and test published wheel
+    runs-on: ubuntu-latest
+    needs: build-publish
+
+    permissions:
+      contents: read
+      packages: read
+
+    env:
+      REGISTRY: ${{ needs.build-publish.outputs.registry }}
+      TAG: ${{ needs.build-publish.outputs.tag }}
+      EXPECTED_VERSION: ${{ needs.build-publish.outputs.version }}
+
+    steps:
+      - name: Checkout tests
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up ORAS
+        uses: oras-project/setup-oras@v2
+        with:
+          version: "1.3.0"
+
+      - name: Login to GitHub Packages
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | oras login ghcr.io \
+            --username "$GITHUB_ACTOR" \
+            --password-stdin
+
+      - name: Download wheel from registry
+        run: |
+          mkdir -p downloaded
+          oras pull "$REGISTRY:$TAG" -o downloaded
+          ls -lh downloaded/
+
+      - name: Install downloaded package
+        run: |
+          python -m pip install --no-deps downloaded/*.whl
+          python -m pip show lab9-calculator
+
+      - name: Verify installed version
+        run: |
+          python - <<'PY'
+          import os
+          import lab9_calculator
+          from importlib.metadata import version
+
+          actual = version("lab9-calculator")
+          expected = os.environ["EXPECTED_VERSION"]
+
+          print("Expected version:", expected)
+          print("Installed version:", actual)
+          print("Package location:", lab9_calculator.__file__)
+
+          assert actual == expected
+          print("Version verification successful!")
+          PY
+
+      - name: Run unit tests
+        run: |
+          python -m unittest discover -s tests -v
+
+  retention:
+    name: Apply package retention policy
+    runs-on: ubuntu-latest
+    needs: [build-publish, download-test]
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Keep two latest release versions
+        uses: actions/delete-package-versions@v5
+        with:
+          package-name: ${{ needs.build-publish.outputs.package_name }}
+          package-type: container
+          min-versions-to-keep: 2
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up ORAS
+        uses: oras-project/setup-oras@v2
+        with:
+          version: "1.3.0"
+
+      - name: Login to GitHub Packages
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | oras login ghcr.io \
+            --username "$GITHUB_ACTOR" \
+            --password-stdin
+
+      - name: List remaining release versions
+        env:
+          REGISTRY: ${{ needs.build-publish.outputs.registry }}
+        run: |
+          echo "Remaining release versions:"
+          oras repo tags "$REGISTRY"
+          
